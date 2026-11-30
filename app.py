@@ -167,6 +167,33 @@ def draf_ai(d, periode, api_key, model, catatan, batas_rendah, batas_tinggi):
     return "".join(b.text for b in resp.content if b.type == "text")
 
 
+def _prompt_user(d, periode, catatan, batas_rendah, batas_tinggi):
+    tot_a, tot_r = d["Anggaran"].sum(), d["Realisasi"].sum()
+    tot_s = tot_r / tot_a * 100 if tot_a > 0 else float("nan")
+    return (
+        f"Periode laporan: {periode}\n"
+        f"Ambang kategori: Rendah < {batas_rendah}%, Sedang {batas_rendah}-{batas_tinggi}%, Tinggi >= {batas_tinggi}%\n"
+        f"Total anggaran: {rp(tot_a)} | Total realisasi: {rp(tot_r)} | "
+        f"Total selisih: {rp(tot_a - tot_r)} | Serapan total: {pct(tot_s)}\n\n"
+        f"Data per OPD (CSV, satuan rupiah):\n{d.round(2).to_csv(index=False)}\n"
+        f"Catatan tambahan dari pengguna (opsional): {catatan or '-'}\n\n"
+        "Susun draf analisis sesuai struktur yang ditetapkan."
+    )
+
+
+def draf_gemini(d, periode, api_key, model, catatan, batas_rendah, batas_tinggi):
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    resp = client.models.generate_content(
+        model=model,
+        contents=_prompt_user(d, periode, catatan, batas_rendah, batas_tinggi),
+        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=0.3),
+    )
+    return resp.text or "(AI tidak mengembalikan teks. Coba lagi.)"
+
+
 def to_excel(d, draf):
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
@@ -188,17 +215,23 @@ with st.sidebar:
     batas_tinggi = st.slider("Batas serapan TINGGI (%)", 0, 100, 80)
     st.divider()
     st.subheader("AI (opsional)")
-    try:
-        _default_key = st.secrets.get("ANTHROPIC_API_KEY", "")
-    except Exception:
-        _default_key = ""
-    api_key = st.text_input(
-        "Anthropic API Key",
+
+    def _secret(name):
+        try:
+            return st.secrets.get(name, "") or os.environ.get(name, "")
+        except Exception:
+            return os.environ.get(name, "")
+
+    gem_key = st.text_input(
+        "Gemini API Key (GRATIS)",
         type="password",
-        value=_default_key or os.environ.get("ANTHROPIC_API_KEY", ""),
-        help="Kosongkan jika hanya ingin draf berbasis aturan.",
+        value=_secret("GEMINI_API_KEY"),
+        help="Dapatkan gratis di aistudio.google.com/apikey",
     )
-    model = st.text_input("Model", "claude-sonnet-5-5")
+    gem_model = st.text_input("Model Gemini", "gemini-2.5-flash")
+    with st.expander("Claude (berbayar, opsional)"):
+        api_key = st.text_input("Anthropic API Key", type="password", value=_secret("ANTHROPIC_API_KEY"))
+        model = st.text_input("Model Claude", "claude-sonnet-5-5")
 
 up = st.file_uploader("Unggah laporan realisasi (Excel/CSV)", type=["xlsx", "xls", "csv"])
 
@@ -268,17 +301,22 @@ if len(anomali):
     st.warning("Perlu verifikasi data (realisasi melebihi pagu / tanpa anggaran): " + ", ".join(anomali["OPD"]))
 
 st.subheader("Draf analisis")
-mode = st.radio("Metode penyusunan", ["Berbasis aturan (tanpa AI)", "AI (Claude)"], horizontal=True)
+mode = st.radio("Metode penyusunan", ["Berbasis aturan (tanpa AI)", "AI Gemini (gratis)", "AI Claude (berbayar)"], horizontal=True)
 catatan = ""
-if mode.startswith("AI"):
+if "AI" in mode:
     catatan = st.text_area("Catatan/konteks tambahan untuk AI (opsional)", placeholder="Contoh: Dinas X sedang ada lelang ulang...")
 
 if st.button("Susun draf analisis", type="primary"):
     with st.spinner("Menyusun draf..."):
         try:
-            if mode.startswith("AI"):
+            if mode.startswith("AI Gemini"):
+                if not gem_key:
+                    st.error("Isi Gemini API Key di sidebar.")
+                    st.stop()
+                st.session_state["draf"] = draf_gemini(hasil, periode, gem_key, gem_model, catatan, batas_rendah, batas_tinggi)
+            elif mode.startswith("AI Claude"):
                 if not api_key:
-                    st.error("Isi Anthropic API Key di sidebar.")
+                    st.error("Isi Anthropic API Key di sidebar (di bagian Claude).")
                     st.stop()
                 st.session_state["draf"] = draf_ai(hasil, periode, api_key, model, catatan, batas_rendah, batas_tinggi)
             else:
